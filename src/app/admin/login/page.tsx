@@ -1,19 +1,52 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
 import { useAdmin } from "@/components/Providers";
 
 export default function AdminLoginPage() {
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
-  const { login, hasCustomPasscode } = useAdmin();
+  const [submitting, setSubmitting] = useState(false);
+
+  const {
+    authMode,
+    isAuthenticated,
+    loading,
+    login,
+    loginWithEmail,
+    hasCustomPasscode,
+  } = useAdmin();
   const router = useRouter();
 
-  const handleSubmit = (e: React.FormEvent) => {
+  useEffect(() => {
+    if (!loading && isAuthenticated) {
+      router.push("/admin");
+    }
+  }, [loading, isAuthenticated, router]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError("");
+
+    if (authMode === "supabase") {
+      setSubmitting(true);
+      try {
+        const res = await loginWithEmail(email, password);
+        if (res.ok) {
+          router.push("/admin");
+        } else {
+          setError(res.error || "Unable to sign in.");
+        }
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     if (login(password)) {
       router.push("/admin");
     } else {
@@ -44,41 +77,75 @@ export default function AdminLoginPage() {
           </p>
         </div>
 
-        <div className="mb-5 p-3 rounded-lg bg-secondary/10 border border-secondary/25 text-[11px] text-on-surface-variant leading-relaxed">
-          <strong className="text-secondary block mb-0.5">
-            Local Preview Lock (Static Mode)
-          </strong>
-          {hasCustomPasscode
-            ? "Enter the local passcode you configured in Backup & Security."
-            : "This static build uses a browser-local preview lock (default demo passcode: admin123). Connect Supabase Auth before deploying sensitive admin workflows publicly."}
-        </div>
+        {authMode === "supabase" ? (
+          <div className="mb-5 p-3 rounded-lg bg-primary/10 border border-primary/25 text-[11px] text-on-surface-variant leading-relaxed flex items-start gap-2">
+            <span className="material-symbols-outlined text-primary text-base shrink-0 mt-0.5">
+              verified_user
+            </span>
+            <div>
+              <strong className="text-primary block mb-0.5">
+                Secured by Supabase Auth
+              </strong>
+              Sign in with your authorized admin email and password. Edits sync live to
+              Supabase Postgres &amp; Storage for all visitors.
+            </div>
+          </div>
+        ) : (
+          <div className="mb-5 p-3 rounded-lg bg-secondary/10 border border-secondary/25 text-[11px] text-on-surface-variant leading-relaxed">
+            <strong className="text-secondary block mb-0.5">
+              Local Preview Lock (Static Mode)
+            </strong>
+            {hasCustomPasscode
+              ? "Enter the local passcode you configured in Backup & Security."
+              : "Supabase environment variables are not configured. This preview uses a browser-local passcode (default: admin123)."}
+          </div>
+        )}
 
-        <form onSubmit={handleSubmit} className="space-y-5">
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {authMode === "supabase" && (
+            <div>
+              <label className="block text-xs font-semibold text-on-surface-variant uppercase tracking-wider mb-2">
+                Admin Email
+              </label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@university.edu"
+                autoComplete="email"
+                className="w-full px-4 py-3 bg-surface-highest/50 border border-outline-variant/30 rounded-lg text-on-surface placeholder:text-outline focus:outline-none focus:border-primary transition-colors text-sm"
+                required
+              />
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-semibold text-on-surface-variant uppercase tracking-wider mb-2">
-              Admin Password
+              {authMode === "supabase" ? "Password" : "Admin Password"}
             </label>
             <input
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter password"
+              autoComplete="current-password"
               className="w-full px-4 py-3 bg-surface-highest/50 border border-outline-variant/30 rounded-lg text-on-surface placeholder:text-outline focus:outline-none focus:border-primary transition-colors text-sm"
               required
             />
           </div>
 
           {error && (
-            <div className="p-3 bg-red-500/10 border border-red-500/30 text-red-400 text-xs rounded-lg">
+            <div className="p-3 bg-red-500/10 border border-red-500/30 text-red-400 text-xs rounded-lg leading-relaxed">
               {error}
             </div>
           )}
 
           <button
             type="submit"
-            className="w-full py-3.5 bg-primary text-on-primary font-bold rounded-lg hover:bg-primary-container transition-all shadow-lg text-sm"
+            disabled={submitting || loading}
+            className="w-full py-3.5 bg-primary text-on-primary font-bold rounded-lg hover:bg-primary-container disabled:opacity-60 transition-all shadow-lg text-sm"
           >
-            Access Control Panel
+            {submitting ? "Signing in..." : "Access Control Panel"}
           </button>
         </form>
 

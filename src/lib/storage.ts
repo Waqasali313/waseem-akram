@@ -1,3 +1,5 @@
+import { getSupabaseClient, isSupabaseConfigured, SUPABASE_STORAGE_BUCKET } from "./supabase";
+
 const DB_NAME = "waseem_portfolio_lms_files_v1";
 const STORE_NAME = "files";
 
@@ -30,7 +32,11 @@ const ALLOWED_EXTENSIONS = [
   "webm",
 ];
 
-export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
+export const MAX_UPLOAD_BYTES = isSupabaseConfigured
+  ? 50 * 1024 * 1024 // 50 MB (Supabase Storage)
+  : 25 * 1024 * 1024; // 25 MB (Browser IndexedDB fallback)
+
+export type UploadFolder = "cv" | "portraits" | "syllabus" | "materials";
 
 export function sanitizeFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/_+/g, "_");
@@ -42,9 +48,63 @@ export function validateUploadFile(file: File): string | null {
     return `File type ".${ext || "unknown"}" is not allowed. Supported: PDF, PPTX, DOCX, XLSX, CSV, ZIP, IPYNB, TXT, BIB, images, MP4/WebM.`;
   }
   if (file.size > MAX_UPLOAD_BYTES) {
-    return `File exceeds the ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB browser storage limit.`;
+    const scope = isSupabaseConfigured ? "cloud storage" : "browser storage";
+    return `File exceeds the ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB ${scope} limit.`;
   }
   return null;
+}
+
+function extractSupabaseObjectPath(url: string): string | null {
+  const marker = `/storage/v1/object/public/${SUPABASE_STORAGE_BUCKET}/`;
+  const idx = url.indexOf(marker);
+  if (idx === -1) return null;
+  const raw = url.slice(idx + marker.length).split("?")[0];
+  return raw ? decodeURIComponent(raw) : null;
+}
+
+export async function uploadFile(
+  file: File,
+  folder: UploadFolder = "materials"
+): Promise<string> {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    return saveFileToIndexedDB(file);
+  }
+
+  const cleanName = sanitizeFileName(file.name);
+  const path = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${cleanName}`;
+
+  const { error } = await supabase.storage
+    .from(SUPABASE_STORAGE_BUCKET)
+    .upload(path, file, {
+      cacheControl: "3600",
+      contentType: file.type || "application/octet-stream",
+      upsert: false,
+    });
+
+  if (error) {
+    throw new Error(error.message || "Failed to upload file to Supabase Storage.");
+  }
+
+  const { data } = supabase.storage
+    .from(SUPABASE_STORAGE_BUCKET)
+    .getPublicUrl(path);
+
+  return data.publicUrl;
+}
+
+export async function deleteUploadedFile(ref: string): Promise<void> {
+  if (!ref) return;
+  if (ref.startsWith("idb:")) {
+    await deleteFileFromIndexedDB(ref);
+    return;
+  }
+
+  const supabase = getSupabaseClient();
+  const objectPath = extractSupabaseObjectPath(ref);
+  if (supabase && objectPath) {
+    await supabase.storage.from(SUPABASE_STORAGE_BUCKET).remove([objectPath]);
+  }
 }
 
 export function formatBytes(bytes?: number): string {

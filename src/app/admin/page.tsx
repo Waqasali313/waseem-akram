@@ -7,7 +7,7 @@ import { useAdmin } from "@/components/Providers";
 import { THEME_PALETTES } from "@/lib/themes";
 import {
   formatBytes,
-  saveFileToIndexedDB,
+  uploadFile,
   validateUploadFile,
 } from "@/lib/storage";
 import { AttachmentManager } from "@/components/admin/AttachmentManager";
@@ -47,9 +47,15 @@ export default function AdminPage() {
   const {
     state,
     loading,
+    authMode,
     isAuthenticated,
+    adminEmail,
+    syncStatus,
+    syncError,
+    hasCloudRecord,
     logout,
     changePassword,
+    syncStateToCloud,
     updatePersonalInfo,
     setTheme,
     addProject,
@@ -211,26 +217,42 @@ export default function AdminPage() {
       notify(err);
       return;
     }
-    const ref = await saveFileToIndexedDB(file);
-    updatePersonalInfo({
-      cvFile: {
-        fileName: file.name,
-        mimeType: file.type || "application/pdf",
-        fileSize: file.size,
-        url: ref,
-        updatedAt: new Date().toISOString(),
-      },
-    });
-    notify(`CV updated to "${file.name}"!`);
+    try {
+      const ref = await uploadFile(file, "cv");
+      updatePersonalInfo({
+        cvFile: {
+          fileName: file.name,
+          mimeType: file.type || "application/pdf",
+          fileSize: file.size,
+          url: ref,
+          updatedAt: new Date().toISOString(),
+        },
+      });
+      notify(`CV updated to "${file.name}"!`);
+    } catch (uploadErr) {
+      notify(
+        uploadErr instanceof Error ? uploadErr.message : "Failed to upload CV."
+      );
+    }
   };
 
-  const handlePortraitUpload = (file: File) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      updatePersonalInfo({ profileImage: String(reader.result) });
+  const handlePortraitUpload = async (file: File) => {
+    const err = validateUploadFile(file);
+    if (err) {
+      notify(err);
+      return;
+    }
+    try {
+      const ref = await uploadFile(file, "portraits");
+      updatePersonalInfo({ profileImage: ref });
       notify("Profile portrait updated!");
-    };
-    reader.readAsDataURL(file);
+    } catch (uploadErr) {
+      notify(
+        uploadErr instanceof Error
+          ? uploadErr.message
+          : "Failed to upload portrait."
+      );
+    }
   };
 
   const handleSyllabusUpload = async (course: LmsCourse, file: File) => {
@@ -239,24 +261,32 @@ export default function AdminPage() {
       notify(err);
       return;
     }
-    const ref = await saveFileToIndexedDB(file);
-    const mat: AttachedMaterial = {
-      id: `syl-${Date.now()}`,
-      title: `${course.code} Syllabus`,
-      category: "syllabus",
-      mimeType: file.type || "application/pdf",
-      fileName: file.name,
-      fileSize: file.size,
-      url: ref,
-      uploadedAt: new Date().toISOString(),
-      published: true,
-    };
-    updateCourse(course.id, {
-      ...course,
-      syllabusFile: mat,
-      updatedAt: new Date().toISOString(),
-    });
-    notify(`Syllabus uploaded for ${course.code}!`);
+    try {
+      const ref = await uploadFile(file, "syllabus");
+      const mat: AttachedMaterial = {
+        id: `syl-${Date.now()}`,
+        title: `${course.code} Syllabus`,
+        category: "syllabus",
+        mimeType: file.type || "application/pdf",
+        fileName: file.name,
+        fileSize: file.size,
+        url: ref,
+        uploadedAt: new Date().toISOString(),
+        published: true,
+      };
+      updateCourse(course.id, {
+        ...course,
+        syllabusFile: mat,
+        updatedAt: new Date().toISOString(),
+      });
+      notify(`Syllabus uploaded for ${course.code}!`);
+    } catch (uploadErr) {
+      notify(
+        uploadErr instanceof Error
+          ? uploadErr.message
+          : "Failed to upload syllabus."
+      );
+    }
   };
 
   const navTabs: Array<{ id: TabId; label: string; icon: string }> = [
@@ -316,8 +346,8 @@ export default function AdminPage() {
               Live Site
             </Link>
             <button
-              onClick={() => {
-                logout();
+              onClick={async () => {
+                await logout();
                 router.push("/admin/login");
               }}
               className="px-3.5 py-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-lg text-xs font-bold flex items-center gap-1.5"
@@ -348,20 +378,80 @@ export default function AdminPage() {
         </aside>
 
         <main className="lg:col-span-9 space-y-6">
-          {/* Local Mode Notice */}
-          <div className="px-4 py-3 rounded-xl bg-secondary/10 border border-secondary/25 text-xs text-on-surface-variant flex items-start gap-2.5">
-            <span className="material-symbols-outlined text-secondary text-lg shrink-0">
-              info
-            </span>
-            <span>
-              <strong className="text-secondary">Static Local Browser Mode:</strong>{" "}
-              Structured edits save to <code className="text-on-surface">localStorage</code>{" "}
-              and uploaded PDFs/slides/materials save to{" "}
-              <code className="text-on-surface">IndexedDB</code> inside this browser. Use{" "}
-              <strong>Export JSON</strong> in Backup &amp; Security to back up changes or
-              connect Supabase for multi-user live student access.
-            </span>
-          </div>
+          {/* Storage / Sync Status Notice */}
+          {authMode === "supabase" ? (
+            <div
+              className={`px-4 py-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-3 ${
+                syncStatus === "error"
+                  ? "bg-red-500/10 border-red-500/30 text-red-300"
+                  : "bg-primary/10 border-primary/25 text-on-surface-variant"
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                <span
+                  className={`material-symbols-outlined text-lg shrink-0 ${
+                    syncStatus === "error" ? "text-red-400" : "text-primary"
+                  }`}
+                >
+                  {syncStatus === "saving"
+                    ? "cloud_upload"
+                    : syncStatus === "error"
+                    ? "cloud_off"
+                    : "cloud_done"}
+                </span>
+                <span>
+                  <strong
+                    className={
+                      syncStatus === "error" ? "text-red-400" : "text-primary"
+                    }
+                  >
+                    Supabase Cloud Sync Active:
+                  </strong>{" "}
+                  {syncStatus === "saving" && "Saving changes to Supabase..."}
+                  {syncStatus === "saved" &&
+                    "All edits and uploaded files are live for all visitors."}
+                  {syncStatus === "error" &&
+                    (syncError || "Failed to sync changes to Supabase.")}
+                  {syncStatus === "idle" &&
+                    (hasCloudRecord
+                      ? `Connected as ${adminEmail || "admin"}. Edits save live to Supabase.`
+                      : `Connected as ${adminEmail || "admin"}. Showing initial CV seed — edits or Publish will create the cloud record.`)}
+                </span>
+              </div>
+              <button
+                onClick={async () => {
+                  const res = await syncStateToCloud();
+                  notify(
+                    res.ok
+                      ? "Synced current data to Supabase!"
+                      : res.error || "Sync failed."
+                  );
+                }}
+                disabled={syncStatus === "saving"}
+                className="px-3 py-1.5 rounded-lg bg-primary text-on-primary font-bold text-[11px] hover:bg-primary-container disabled:opacity-60 shrink-0"
+              >
+                {syncStatus === "error"
+                  ? "Retry Sync"
+                  : hasCloudRecord
+                  ? "Sync Now"
+                  : "Publish to Cloud"}
+              </button>
+            </div>
+          ) : (
+            <div className="px-4 py-3 rounded-xl bg-secondary/10 border border-secondary/25 text-xs text-on-surface-variant flex items-start gap-2.5">
+              <span className="material-symbols-outlined text-secondary text-lg shrink-0">
+                info
+              </span>
+              <span>
+                <strong className="text-secondary">Static Local Browser Mode:</strong>{" "}
+                Structured edits save to <code className="text-on-surface">localStorage</code>{" "}
+                and uploaded PDFs/slides/materials save to{" "}
+                <code className="text-on-surface">IndexedDB</code> inside this browser. Use{" "}
+                <strong>Export JSON</strong> in Backup &amp; Security to back up changes or
+                connect Supabase for multi-user live student access.
+              </span>
+            </div>
+          )}
 
           {/* 1. OVERVIEW */}
           {tab === "overview" && (
@@ -533,7 +623,8 @@ export default function AdminPage() {
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
-                        if (f) handlePortraitUpload(f);
+                        if (f) void handlePortraitUpload(f);
+                        e.target.value = "";
                       }}
                     />
                   </label>
@@ -1621,8 +1712,16 @@ export default function AdminPage() {
             <div className="space-y-6">
               <div className="glass-card p-6 md:p-8 rounded-2xl border border-outline-variant/30 space-y-4">
                 <h2 className="text-xl font-bold font-[var(--font-display)]">
-                  Change Local Preview Passcode
+                  {authMode === "supabase"
+                    ? "Account & Password (Supabase Auth)"
+                    : "Change Local Preview Passcode"}
                 </h2>
+                {authMode === "supabase" && adminEmail && (
+                  <p className="text-xs text-on-surface-variant">
+                    Signed in as{" "}
+                    <strong className="text-on-surface">{adminEmail}</strong>
+                  </p>
+                )}
                 <div className="space-y-3 max-w-md">
                   <input
                     type="password"
@@ -1644,15 +1743,27 @@ export default function AdminPage() {
                   />
                   {passErr && <p className="text-red-400 text-xs">{passErr}</p>}
                   <button
-                    onClick={() => {
+                    onClick={async () => {
                       if (!passForm.newPass)
                         return setPassErr("Password cannot be empty.");
+                      if (authMode === "supabase" && passForm.newPass.length < 8)
+                        return setPassErr(
+                          "Password must be at least 8 characters."
+                        );
                       if (passForm.newPass !== passForm.confirm)
                         return setPassErr("Passwords do not match.");
-                      changePassword(passForm.newPass);
+                      const res = await changePassword(passForm.newPass);
+                      if (!res.ok) {
+                        setPassErr(res.error || "Failed to update password.");
+                        return;
+                      }
                       setPassErr("");
                       setPassForm({ newPass: "", confirm: "" });
-                      notify("Local passcode updated!");
+                      notify(
+                        authMode === "supabase"
+                          ? "Supabase admin password updated!"
+                          : "Local passcode updated!"
+                      );
                     }}
                     className="px-5 py-2.5 bg-primary text-on-primary rounded-lg text-xs font-bold"
                   >

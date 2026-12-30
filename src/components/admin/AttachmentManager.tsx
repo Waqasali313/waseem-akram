@@ -3,9 +3,9 @@
 import React, { useState } from "react";
 import { AttachedMaterial, MaterialCategory } from "@/lib/types";
 import {
-  deleteFileFromIndexedDB,
+  deleteUploadedFile,
   formatBytes,
-  saveFileToIndexedDB,
+  uploadFile,
   validateUploadFile,
 } from "@/lib/storage";
 import { getMaterialCategoryIcon } from "../Providers";
@@ -54,7 +54,7 @@ export function AttachmentManager({
     }
     setUploading(true);
     try {
-      const ref = await saveFileToIndexedDB(file);
+      const ref = await uploadFile(file, "materials");
       const newMat: AttachedMaterial = {
         id: `mat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         title: title.trim() || file.name.replace(/\.[^/.]+$/, ""),
@@ -71,8 +71,12 @@ export function AttachmentManager({
       setTitle("");
       setDescription("");
       onNotify(`Uploaded "${newMat.title}"!`);
-    } catch {
-      setError("Failed to store file in browser IndexedDB.");
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Failed to upload file."
+      );
     } finally {
       setUploading(false);
     }
@@ -109,8 +113,8 @@ export function AttachmentManager({
   };
 
   const handleDelete = async (item: AttachedMaterial) => {
-    if (item.url.startsWith("idb:")) {
-      await deleteFileFromIndexedDB(item.url).catch(() => {});
+    if (item.url) {
+      await deleteUploadedFile(item.url).catch(() => {});
     }
     onChange(materials.filter((m) => m.id !== item.id));
     onNotify("Material removed.");

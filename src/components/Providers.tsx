@@ -1,6 +1,14 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
+import React, {
+  createContext,
+  useContext,
+  useEffect,
+  useState,
+  useCallback,
+  useRef,
+} from "react";
+import type { User } from "@supabase/supabase-js";
 import {
   AttachedMaterial,
   AwardEntry,
@@ -16,6 +24,11 @@ import {
 import { SEED_DATA } from "@/data/seed";
 import { applyPaletteToDocument } from "@/lib/themes";
 import { Language } from "@/lib/i18n";
+import {
+  getSupabaseClient,
+  isSupabaseConfigured,
+  PORTFOLIO_STATE_ROW_ID,
+} from "@/lib/supabase";
 
 const DATA_KEY = "waseem_portfolio_lms_data_v1";
 const AUTH_KEY = "waseem_portfolio_is_auth";
@@ -24,14 +37,41 @@ const LANG_KEY = "waseem_portfolio_language";
 const PROGRESS_KEY = "waseem_lms_completed_materials";
 const DEFAULT_PASSCODE = "admin123";
 
+export type AuthMode = "supabase" | "local";
+export type SyncStatus = "idle" | "saving" | "saved" | "error";
+
+function mergeWithSeed(parsed?: Partial<PortfolioState> | null): PortfolioState {
+  if (!parsed) return SEED_DATA;
+  return {
+    ...SEED_DATA,
+    ...parsed,
+    personalInfo: {
+      ...SEED_DATA.personalInfo,
+      ...(parsed.personalInfo || {}),
+    },
+  };
+}
+
 interface AdminContextValue {
   state: PortfolioState;
   loading: boolean;
+  authMode: AuthMode;
   isAuthenticated: boolean;
+  adminEmail: string | null;
   hasCustomPasscode: boolean;
+  syncStatus: SyncStatus;
+  syncError: string | null;
+  hasCloudRecord: boolean;
   login: (password: string) => boolean;
-  logout: () => void;
-  changePassword: (newPassword: string) => void;
+  loginWithEmail: (
+    email: string,
+    password: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  logout: () => Promise<void>;
+  changePassword: (
+    newPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  syncStateToCloud: () => Promise<{ ok: boolean; error?: string }>;
   updatePersonalInfo: (partial: Partial<PersonalInfo>) => void;
   setTheme: (themeKey: string) => void;
   // Research / Projects
@@ -97,54 +137,206 @@ export function getMaterialCategoryIcon(category: AttachedMaterial["category"]):
 }
 
 export function Providers({ children }: { children: React.ReactNode }) {
+  const authMode: AuthMode = isSupabaseConfigured ? "supabase" : "local";
+
   const [state, setState] = useState<PortfolioState>(SEED_DATA);
   const [loading, setLoading] = useState(true);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const [adminUserId, setAdminUserId] = useState<string | null>(null);
   const [hasCustomPasscode, setHasCustomPasscode] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>("idle");
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [hasCloudRecord, setHasCloudRecord] = useState(false);
   const [language, setLanguage] = useState<Language>("en");
   const [langReady, setLangReady] = useState(false);
   const [completedMaterialIds, setCompletedMaterialIds] = useState<string[]>([]);
 
+  const stateRef = useRef<PortfolioState>(SEED_DATA);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const adminUserIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    try {
-      setIsAuthenticated(localStorage.getItem(AUTH_KEY) === "true");
-      setHasCustomPasscode(Boolean(localStorage.getItem(PASS_KEY)));
+    stateRef.current = state;
+  }, [state]);
 
-      const savedData = localStorage.getItem(DATA_KEY);
-      if (savedData) {
-        const parsed = JSON.parse(savedData) as Partial<PortfolioState>;
-        setState((prev) => ({
-          ...prev,
-          ...parsed,
-          personalInfo: {
-            ...prev.personalInfo,
-            ...(parsed.personalInfo || {}),
-          },
-        }));
-        if (parsed.currentTheme) {
-          applyPaletteToDocument(parsed.currentTheme);
+  useEffect(() => {
+    adminUserIdRef.current = adminUserId;
+  }, [adminUserId]);
+
+  const checkAdminMembership = useCallback(
+    async (user: User | null): Promise<boolean> => {
+      const supabase = getSupabaseClient();
+      if (!supabase || !user) return false;
+
+      const { data, error } = await supabase
+        .from("waseem_admins")
+        .select("user_id")
+        .eq("user_id", user.id)
+        .maybeSingle();
+
+      if (error || !data) {
+        return false;
+      }
+      return true;
+    },
+    []
+  );
+
+  const pushStateToSupabase = useCallback(
+    async (
+      nextState: PortfolioState
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const supabase = getSupabaseClient();
+      if (!supabase) {
+        return { ok: false, error: "Supabase is not configured." };
+      }
+
+      setSyncStatus("saving");
+      setSyncError(null);
+
+      const { error } = await supabase.from("waseem_portfolio_state").upsert(
+        {
+          id: PORTFOLIO_STATE_ROW_ID,
+          data: nextState,
+          updated_at: nextState.updatedAt,
+          updated_by: adminUserIdRef.current,
+        },
+        { onConflict: "id" }
+      );
+
+      if (error) {
+        setSyncStatus("error");
+        setSyncError(error.message || "Failed to save changes to Supabase.");
+        return { ok: false, error: error.message };
+      }
+
+      setHasCloudRecord(true);
+      setSyncStatus("saved");
+      setSyncError(null);
+      return { ok: true };
+    },
+    []
+  );
+
+  useEffect(() => {
+    let active = true;
+
+    const hydrate = async () => {
+      try {
+        const savedLang = localStorage.getItem(LANG_KEY);
+        if (savedLang === "en" || savedLang === "ur") {
+          setLanguage(savedLang);
         }
-      } else {
+
+        const savedProgress = localStorage.getItem(PROGRESS_KEY);
+        if (savedProgress) {
+          const arr = JSON.parse(savedProgress);
+          if (Array.isArray(arr)) setCompletedMaterialIds(arr);
+        }
+
+        const supabase = getSupabaseClient();
+
+        if (!supabase) {
+          // Local static preview fallback when Supabase env vars are absent
+          setIsAuthenticated(localStorage.getItem(AUTH_KEY) === "true");
+          setHasCustomPasscode(Boolean(localStorage.getItem(PASS_KEY)));
+
+          const savedData = localStorage.getItem(DATA_KEY);
+          if (savedData) {
+            const merged = mergeWithSeed(
+              JSON.parse(savedData) as Partial<PortfolioState>
+            );
+            setState(merged);
+            stateRef.current = merged;
+            applyPaletteToDocument(merged.currentTheme);
+          } else {
+            applyPaletteToDocument(SEED_DATA.currentTheme);
+          }
+          return;
+        }
+
+        // Supabase mode: load public portfolio state + verify auth session in parallel
+        const [cloudRes, sessionRes] = await Promise.all([
+          supabase
+            .from("waseem_portfolio_state")
+            .select("data, updated_at")
+            .eq("id", PORTFOLIO_STATE_ROW_ID)
+            .maybeSingle(),
+          supabase.auth.getSession(),
+        ]);
+
+        if (!active) return;
+
+        if (cloudRes.data?.data) {
+          const merged = mergeWithSeed(
+            cloudRes.data.data as Partial<PortfolioState>
+          );
+          setState(merged);
+          stateRef.current = merged;
+          setHasCloudRecord(true);
+          applyPaletteToDocument(merged.currentTheme);
+        } else {
+          setHasCloudRecord(false);
+          applyPaletteToDocument(SEED_DATA.currentTheme);
+        }
+
+        const user = sessionRes.data.session?.user ?? null;
+        if (user) {
+          const authorized = await checkAdminMembership(user);
+          if (!active) return;
+          setIsAuthenticated(authorized);
+          setAdminEmail(authorized ? user.email ?? null : null);
+          setAdminUserId(authorized ? user.id : null);
+          adminUserIdRef.current = authorized ? user.id : null;
+        } else {
+          setIsAuthenticated(false);
+          setAdminEmail(null);
+          setAdminUserId(null);
+          adminUserIdRef.current = null;
+        }
+      } catch (err) {
+        console.error("Failed to hydrate portfolio state:", err);
         applyPaletteToDocument(SEED_DATA.currentTheme);
+      } finally {
+        if (active) {
+          setLoading(false);
+          setLangReady(true);
+        }
+      }
+    };
+
+    void hydrate();
+
+    const supabase = getSupabaseClient();
+    const authSub = supabase?.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user ?? null;
+      if (!user) {
+        setIsAuthenticated(false);
+        setAdminEmail(null);
+        setAdminUserId(null);
+        adminUserIdRef.current = null;
+        return;
       }
 
-      const savedLang = localStorage.getItem(LANG_KEY);
-      if (savedLang === "en" || savedLang === "ur") {
-        setLanguage(savedLang);
-      }
+      // Defer membership query to avoid locking inside onAuthStateChange callback
+      setTimeout(() => {
+        void checkAdminMembership(user).then((authorized) => {
+          if (!active) return;
+          setIsAuthenticated(authorized);
+          setAdminEmail(authorized ? user.email ?? null : null);
+          setAdminUserId(authorized ? user.id : null);
+          adminUserIdRef.current = authorized ? user.id : null;
+        });
+      }, 0);
+    });
 
-      const savedProgress = localStorage.getItem(PROGRESS_KEY);
-      if (savedProgress) {
-        const arr = JSON.parse(savedProgress);
-        if (Array.isArray(arr)) setCompletedMaterialIds(arr);
-      }
-    } catch (err) {
-      console.error("Failed to hydrate portfolio state:", err);
-    } finally {
-      setLoading(false);
-      setLangReady(true);
-    }
-  }, []);
+    return () => {
+      active = false;
+      authSub?.data.subscription.unsubscribe();
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, [checkAdminMembership]);
 
   useEffect(() => {
     if (!langReady) return;
@@ -153,17 +345,39 @@ export function Providers({ children }: { children: React.ReactNode }) {
     localStorage.setItem(LANG_KEY, language);
   }, [language, langReady]);
 
-  const persist = useCallback((next: PortfolioState) => {
-    const stamped = { ...next, updatedAt: new Date().toISOString() };
-    setState(stamped);
-    try {
-      localStorage.setItem(DATA_KEY, JSON.stringify(stamped));
-    } catch (err) {
-      console.error("Failed to save state to localStorage:", err);
-    }
-  }, []);
+  const persist = useCallback(
+    (next: PortfolioState, immediate = false) => {
+      const stamped = { ...next, updatedAt: new Date().toISOString() };
+      setState(stamped);
+      stateRef.current = stamped;
+
+      if (authMode === "local") {
+        try {
+          localStorage.setItem(DATA_KEY, JSON.stringify(stamped));
+        } catch (err) {
+          console.error("Failed to save state to localStorage:", err);
+        }
+        return;
+      }
+
+      // Cloud mode: debounce rapid keystrokes, or flush immediately for structural actions
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (immediate) {
+        void pushStateToSupabase(stamped);
+      } else {
+        setSyncStatus("saving");
+        saveTimerRef.current = setTimeout(() => {
+          void pushStateToSupabase(stateRef.current);
+        }, 500);
+      }
+    },
+    [authMode, pushStateToSupabase]
+  );
 
   const login = (password: string) => {
+    if (authMode === "supabase") {
+      return false;
+    }
     const expected = localStorage.getItem(PASS_KEY) || DEFAULT_PASSCODE;
     if (password === expected) {
       setIsAuthenticated(true);
@@ -173,105 +387,254 @@ export function Providers({ children }: { children: React.ReactNode }) {
     return false;
   };
 
-  const logout = () => {
-    setIsAuthenticated(false);
-    localStorage.removeItem(AUTH_KEY);
+  const loginWithEmail = async (
+    email: string,
+    password: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return { ok: false, error: "Supabase is not configured." };
+    }
+
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email.trim(),
+      password,
+    });
+
+    if (error || !data.user) {
+      return {
+        ok: false,
+        error: error?.message || "Invalid email or password.",
+      };
+    }
+
+    const authorized = await checkAdminMembership(data.user);
+    if (!authorized) {
+      await supabase.auth.signOut();
+      return {
+        ok: false,
+        error:
+          "Account signed in, but is not authorized as an admin. Add this user's ID to public.waseem_admins in Supabase.",
+      };
+    }
+
+    setIsAuthenticated(true);
+    setAdminEmail(data.user.email ?? null);
+    setAdminUserId(data.user.id);
+    adminUserIdRef.current = data.user.id;
+    return { ok: true };
   };
 
-  const changePassword = (newPassword: string) => {
-    localStorage.setItem(PASS_KEY, newPassword);
-    setHasCustomPasscode(true);
+  const logout = async () => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      await supabase.auth.signOut();
+    } else {
+      localStorage.removeItem(AUTH_KEY);
+    }
+    setIsAuthenticated(false);
+    setAdminEmail(null);
+    setAdminUserId(null);
+    adminUserIdRef.current = null;
+    setSyncStatus("idle");
+    setSyncError(null);
+  };
+
+  const changePassword = async (
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      localStorage.setItem(PASS_KEY, newPassword);
+      setHasCustomPasscode(true);
+      return { ok: true };
+    }
+
+    const { error } = await supabase.auth.updateUser({
+      password: newPassword,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  };
+
+  const syncStateToCloud = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    const stamped = { ...stateRef.current, updatedAt: new Date().toISOString() };
+    setState(stamped);
+    stateRef.current = stamped;
+    return pushStateToSupabase(stamped);
   };
 
   const updatePersonalInfo = (partial: Partial<PersonalInfo>) => {
     persist({
-      ...state,
-      personalInfo: { ...state.personalInfo, ...partial },
+      ...stateRef.current,
+      personalInfo: { ...stateRef.current.personalInfo, ...partial },
     });
   };
 
   const setTheme = (themeKey: string) => {
     applyPaletteToDocument(themeKey);
-    persist({ ...state, currentTheme: themeKey });
+    persist({ ...stateRef.current, currentTheme: themeKey }, true);
   };
 
   const addProject = (project: ResearchProject) =>
-    persist({ ...state, researchInterests: [project, ...state.researchInterests] });
+    persist(
+      {
+        ...stateRef.current,
+        researchInterests: [project, ...stateRef.current.researchInterests],
+      },
+      true
+    );
   const updateProject = (id: string, project: ResearchProject) =>
-    persist({
-      ...state,
-      researchInterests: state.researchInterests.map((p) => (p.id === id ? project : p)),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        researchInterests: stateRef.current.researchInterests.map((p) =>
+          p.id === id ? project : p
+        ),
+      },
+      true
+    );
   const deleteProject = (id: string) =>
-    persist({
-      ...state,
-      researchInterests: state.researchInterests.filter((p) => p.id !== id),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        researchInterests: stateRef.current.researchInterests.filter(
+          (p) => p.id !== id
+        ),
+      },
+      true
+    );
 
   const addPublication = (pub: PublicationEntry) =>
-    persist({ ...state, publications: [pub, ...state.publications] });
+    persist(
+      {
+        ...stateRef.current,
+        publications: [pub, ...stateRef.current.publications],
+      },
+      true
+    );
   const updatePublication = (id: string, pub: PublicationEntry) =>
-    persist({
-      ...state,
-      publications: state.publications.map((p) => (p.id === id ? pub : p)),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        publications: stateRef.current.publications.map((p) =>
+          p.id === id ? pub : p
+        ),
+      },
+      true
+    );
   const deletePublication = (id: string) =>
-    persist({
-      ...state,
-      publications: state.publications.filter((p) => p.id !== id),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        publications: stateRef.current.publications.filter((p) => p.id !== id),
+      },
+      true
+    );
 
   const addExperience = (exp: ExperienceEntry) =>
-    persist({ ...state, experience: [exp, ...state.experience] });
+    persist(
+      { ...stateRef.current, experience: [exp, ...stateRef.current.experience] },
+      true
+    );
   const updateExperience = (id: string, exp: ExperienceEntry) =>
-    persist({
-      ...state,
-      experience: state.experience.map((e) => (e.id === id ? exp : e)),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        experience: stateRef.current.experience.map((e) =>
+          e.id === id ? exp : e
+        ),
+      },
+      true
+    );
   const deleteExperience = (id: string) =>
-    persist({
-      ...state,
-      experience: state.experience.filter((e) => e.id !== id),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        experience: stateRef.current.experience.filter((e) => e.id !== id),
+      },
+      true
+    );
 
   const addEducation = (edu: EducationEntry) =>
-    persist({ ...state, education: [edu, ...state.education] });
+    persist(
+      { ...stateRef.current, education: [edu, ...stateRef.current.education] },
+      true
+    );
   const updateEducation = (id: string, edu: EducationEntry) =>
-    persist({
-      ...state,
-      education: state.education.map((e) => (e.id === id ? edu : e)),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        education: stateRef.current.education.map((e) =>
+          e.id === id ? edu : e
+        ),
+      },
+      true
+    );
   const deleteEducation = (id: string) =>
-    persist({
-      ...state,
-      education: state.education.filter((e) => e.id !== id),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        education: stateRef.current.education.filter((e) => e.id !== id),
+      },
+      true
+    );
 
   const updateSkillGroups = (skillGroups: SkillGroup[]) =>
-    persist({ ...state, skillGroups });
+    persist({ ...stateRef.current, skillGroups }, true);
 
   const updateCoursesTaught = (coursesTaught: string[]) =>
-    persist({ ...state, coursesTaught });
+    persist({ ...stateRef.current, coursesTaught }, true);
 
   const addAward = (award: AwardEntry) =>
-    persist({ ...state, awards: [award, ...state.awards] });
+    persist(
+      { ...stateRef.current, awards: [award, ...stateRef.current.awards] },
+      true
+    );
   const updateAward = (id: string, award: AwardEntry) =>
-    persist({
-      ...state,
-      awards: state.awards.map((a) => (a.id === id ? award : a)),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        awards: stateRef.current.awards.map((a) => (a.id === id ? award : a)),
+      },
+      true
+    );
   const deleteAward = (id: string) =>
-    persist({ ...state, awards: state.awards.filter((a) => a.id !== id) });
+    persist(
+      {
+        ...stateRef.current,
+        awards: stateRef.current.awards.filter((a) => a.id !== id),
+      },
+      true
+    );
 
   const addCourse = (course: LmsCourse) =>
-    persist({ ...state, courses: [course, ...state.courses] });
+    persist(
+      { ...stateRef.current, courses: [course, ...stateRef.current.courses] },
+      true
+    );
   const updateCourse = (id: string, course: LmsCourse) =>
-    persist({
-      ...state,
-      courses: state.courses.map((c) => (c.id === id ? course : c)),
-    });
+    persist(
+      {
+        ...stateRef.current,
+        courses: stateRef.current.courses.map((c) =>
+          c.id === id ? course : c
+        ),
+      },
+      true
+    );
   const deleteCourse = (id: string) =>
-    persist({ ...state, courses: state.courses.filter((c) => c.id !== id) });
+    persist(
+      {
+        ...stateRef.current,
+        courses: stateRef.current.courses.filter((c) => c.id !== id),
+      },
+      true
+    );
 
   const toggleMaterialCompleted = (materialId: string) => {
     setCompletedMaterialIds((prev) => {
@@ -286,7 +649,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
   };
 
   const exportData = () => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], {
+    const blob = new Blob([JSON.stringify(stateRef.current, null, 2)], {
       type: "application/json",
     });
     const url = URL.createObjectURL(blob);
@@ -300,15 +663,8 @@ export function Providers({ children }: { children: React.ReactNode }) {
   const importData = (jsonText: string) => {
     try {
       const parsed = JSON.parse(jsonText) as Partial<PortfolioState>;
-      const merged: PortfolioState = {
-        ...SEED_DATA,
-        ...parsed,
-        personalInfo: {
-          ...SEED_DATA.personalInfo,
-          ...(parsed.personalInfo || {}),
-        },
-      };
-      persist(merged);
+      const merged = mergeWithSeed(parsed);
+      persist(merged, true);
       if (merged.currentTheme) applyPaletteToDocument(merged.currentTheme);
       return true;
     } catch (err) {
@@ -318,23 +674,37 @@ export function Providers({ children }: { children: React.ReactNode }) {
   };
 
   const resetToDefaults = () => {
-    localStorage.removeItem(DATA_KEY);
-    setState(SEED_DATA);
+    if (authMode === "local") {
+      localStorage.removeItem(DATA_KEY);
+      setState(SEED_DATA);
+      stateRef.current = SEED_DATA;
+      applyPaletteToDocument(SEED_DATA.currentTheme);
+      return;
+    }
     applyPaletteToDocument(SEED_DATA.currentTheme);
+    persist(SEED_DATA, true);
   };
 
-  const toggleLanguage = () => setLanguage((prev) => (prev === "en" ? "ur" : "en"));
+  const toggleLanguage = () =>
+    setLanguage((prev) => (prev === "en" ? "ur" : "en"));
 
   return (
     <AdminContext.Provider
       value={{
         state,
         loading,
+        authMode,
         isAuthenticated,
+        adminEmail,
         hasCustomPasscode,
+        syncStatus,
+        syncError,
+        hasCloudRecord,
         login,
+        loginWithEmail,
         logout,
         changePassword,
+        syncStateToCloud,
         updatePersonalInfo,
         setTheme,
         addProject,
